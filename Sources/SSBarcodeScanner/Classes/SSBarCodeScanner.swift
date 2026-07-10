@@ -115,8 +115,9 @@ import UIKit
         videoPreviewLayer?.frame = videoPreviewView.bounds
         addMaskLayerToVideoPreviewLayer(rect: squareView.frame)
         // Restrict detection to the visible scan square — dramatically speeds up recognition
-        if let layer = videoPreviewLayer {
-            let scanRect = videoPreviewView.convert(squareView.frame, to: videoPreviewView)
+        // Guard: squareView must have a valid frame before we can compute the interest rect
+        if let layer = videoPreviewLayer, squareView.bounds != .zero {
+            let scanRect = view.convert(squareView.frame, to: videoPreviewView)
             metadataOutput?.rectOfInterest = layer.metadataOutputRectConverted(fromLayerRect: scanRect)
         }
     }
@@ -151,75 +152,56 @@ import UIKit
     }
 
     func setupCaptureSession() {
-        if #available(iOS 10.0, *) {
-            guard let captureDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
-                delegate?
-                    .qrScannerDidFail(self, error: self.localize("barcode_no_back_camera"))
-                return
-            }
-            currentDevice = captureDevice
-            
-            do {
-                let input = try AVCaptureDeviceInput(device: captureDevice)
-                captureSession.addInput(input)
-                currentDeviceInput = input
-            } catch {
-                delegate?.qrScannerDidFail(self, error: error.localizedDescription)
-                return
-            }
-            
-            let output = AVCaptureMetadataOutput()
-            captureSession.addOutput(output)
-            // Use a background queue so metadata callbacks don't compete with the main thread
-            let metadataQueue = DispatchQueue(label: "com.ssbarcodescanner.metadata", qos: .userInteractive)
-            output.setMetadataObjectsDelegate(self, queue: metadataQueue)
-            self.metadataOutput = output
-            if #available(iOS 15.4, *) {
-                output.metadataObjectTypes = [
-                    .qr,
-                    .ean13,
-                    .ean8,
-                    .code128,
-                    .code39,
-                    .code93,
-                    .code39Mod43,
-                    .pdf417,
-                    .aztec,
-                    .microQR,
-                    .gs1DataBar,
-                    .microPDF417,
-                    .gs1DataBarLimited,
-                    .gs1DataBarExpanded,
-                    .codabar
-                ]
-            } else {
-                output.metadataObjectTypes = [
-                    .qr,
-                    .ean13,
-                    .ean8,
-                    .code128,
-                    .code39,
-                    .code93,
-                    .code39Mod43,
-                    .pdf417,
-                    .aztec
-                ]
-            }
-            
-            videoPreviewLayer = AVCaptureVideoPreviewLayer(session: captureSession)
-            videoPreviewLayer?.videoGravity = .resizeAspectFill
-            videoPreviewLayer?.frame = videoPreviewView.bounds
-            videoPreviewLayer?.connection?.videoOrientation = .portrait
-            if let videoPreviewLayer = videoPreviewLayer {
-                videoPreviewView.layer.addSublayer(videoPreviewLayer)
-            }
-            heightScannerView.constant = UIDevice.current.userInterfaceIdiom == .phone ? 200 : 400
-            widthScannerView.constant = UIDevice.current.userInterfaceIdiom == .phone ? 200 : 400
-        } else {
-            // Fallback on earlier versions
+        guard let captureDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            delegate?.qrScannerDidFail(self, error: self.localize("barcode_no_back_camera"))
+            return
         }
-        
+        currentDevice = captureDevice
 
+        do {
+            let input = try AVCaptureDeviceInput(device: captureDevice)
+            captureSession.addInput(input)
+            currentDeviceInput = input
+        } catch {
+            delegate?.qrScannerDidFail(self, error: error.localizedDescription)
+            return
+        }
+
+        let output = AVCaptureMetadataOutput()
+        captureSession.addOutput(output)
+        // Use a background queue so metadata callbacks don't compete with the main thread
+        let metadataQueue = DispatchQueue(label: "com.ssbarcodescanner.metadata", qos: .userInteractive)
+        output.setMetadataObjectsDelegate(self, queue: metadataQueue)
+        self.metadataOutput = output
+
+        // iOS 16+ minimum — all barcode types including iOS 15.4+ ones are available
+        output.metadataObjectTypes = [
+            .qr,
+            .ean13,
+            .ean8,
+            .code128,
+            .code39,
+            .code93,
+            .code39Mod43,
+            .pdf417,
+            .aztec,
+            .microQR,
+            .gs1DataBar,
+            .microPDF417,
+            .gs1DataBarLimited,
+            .gs1DataBarExpanded,
+            .codabar
+        ]
+
+        videoPreviewLayer = AVCaptureVideoPreviewLayer(session: captureSession)
+        videoPreviewLayer?.videoGravity = .resizeAspectFill
+        videoPreviewLayer?.frame = videoPreviewView.bounds
+        videoPreviewLayer?.connection?.videoOrientation = .portrait
+        if let videoPreviewLayer = videoPreviewLayer {
+            videoPreviewView.layer.addSublayer(videoPreviewLayer)
+        }
+        heightScannerView.constant = UIDevice.current.userInterfaceIdiom == .phone ? 200 : 400
+        widthScannerView.constant = UIDevice.current.userInterfaceIdiom == .phone ? 200 : 400
     }
 
     
@@ -272,30 +254,32 @@ import UIKit
     
     func toggleCamera() {
         guard let currentInput = currentDeviceInput else { return }
-        captureSession.beginConfiguration()
-        captureSession.removeInput(currentInput)
-        
-        let newCameraPosition: AVCaptureDevice.Position = currentInput.device.position == .back ? .front : .back
-        if #available(iOS 10.0, *) {
+        // Run all session mutations on sessionQueue to avoid conflicts with startRunning/stopRunning
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.captureSession.beginConfiguration()
+            self.captureSession.removeInput(currentInput)
+
+            let newCameraPosition: AVCaptureDevice.Position = currentInput.device.position == .back ? .front : .back
             guard let newDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: newCameraPosition) else {
-                delegate?.qrScannerDidFail(self, error: self.localize("barcode_no_main_camera"))
-                captureSession.commitConfiguration()
+                self.captureSession.commitConfiguration()
+                DispatchQueue.main.async {
+                    self.delegate?.qrScannerDidFail(self, error: self.localize("barcode_no_main_camera"))
+                }
                 return
             }
             do {
                 let newInput = try AVCaptureDeviceInput(device: newDevice)
-                captureSession.addInput(newInput)
-                currentDeviceInput = newInput
-                currentDevice = newDevice
+                self.captureSession.addInput(newInput)
+                self.currentDeviceInput = newInput
+                self.currentDevice = newDevice
             } catch {
-                delegate?.qrScannerDidFail(self, error: error.localizedDescription)
+                DispatchQueue.main.async {
+                    self.delegate?.qrScannerDidFail(self, error: error.localizedDescription)
+                }
             }
-            captureSession.commitConfiguration()
-        } else {
-            // Fallback on earlier versions
+            self.captureSession.commitConfiguration()
         }
-        
-    
     }
     
     public func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
