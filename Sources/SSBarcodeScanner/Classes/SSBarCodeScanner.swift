@@ -40,7 +40,9 @@ import UIKit
     private var videoPreviewLayer: AVCaptureVideoPreviewLayer?
     private var currentDevice: AVCaptureDevice?
     private var currentDeviceInput: AVCaptureDeviceInput?
+    private var metadataOutput: AVCaptureMetadataOutput?
     private var isTorchOn = false
+    private let sessionQueue = DispatchQueue(label: "com.ssbarcodescanner.session", qos: .userInitiated)
     public var showLinkAssetButton:Bool = false
     
     @objc public weak var delegate: SSScannerCodeDelegate?
@@ -112,6 +114,11 @@ import UIKit
         super.viewDidLayoutSubviews()
         videoPreviewLayer?.frame = videoPreviewView.bounds
         addMaskLayerToVideoPreviewLayer(rect: squareView.frame)
+        // Restrict detection to the visible scan square — dramatically speeds up recognition
+        if let layer = videoPreviewLayer {
+            let scanRect = videoPreviewView.convert(squareView.frame, to: videoPreviewView)
+            metadataOutput?.rectOfInterest = layer.metadataOutputRectConverted(fromLayerRect: scanRect)
+        }
     }
     
     func addMaskLayerToVideoPreviewLayer(rect: CGRect) {
@@ -163,7 +170,10 @@ import UIKit
             
             let output = AVCaptureMetadataOutput()
             captureSession.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+            // Use a background queue so metadata callbacks don't compete with the main thread
+            let metadataQueue = DispatchQueue(label: "com.ssbarcodescanner.metadata", qos: .userInteractive)
+            output.setMetadataObjectsDelegate(self, queue: metadataQueue)
+            self.metadataOutput = output
             if #available(iOS 15.4, *) {
                 output.metadataObjectTypes = [
                     .qr,
@@ -220,14 +230,16 @@ import UIKit
     }
     
     func startScanning() {
-        if !captureSession.isRunning {
-            captureSession.startRunning()
+        sessionQueue.async { [weak self] in
+            guard let self, !self.captureSession.isRunning else { return }
+            self.captureSession.startRunning()
         }
     }
-    
+
     func stopScanning() {
-        if captureSession.isRunning {
-            captureSession.stopRunning()
+        sessionQueue.async { [weak self] in
+            guard let self, self.captureSession.isRunning else { return }
+            self.captureSession.stopRunning()
         }
     }
     
@@ -289,13 +301,16 @@ import UIKit
     public func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
         guard let metadataObject = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let stringValue = metadataObject.stringValue else {
-            delegate?.qrScannerDidFail(self, error: self.localize("barcode_qr_code_error"))
+            DispatchQueue.main.async {
+                self.delegate?.qrScannerDidFail(self, error: self.localize("barcode_qr_code_error"))
+            }
             return
         }
-        
-        delegate?.qrScanner(self, scanDidComplete: stringValue)
         stopScanning()
-        dismiss(animated: true, completion: nil)
+        DispatchQueue.main.async {
+            self.delegate?.qrScanner(self, scanDidComplete: stringValue)
+            self.dismiss(animated: true, completion: nil)
+        }
     }
     
     // Adds buttons to view which can we used as extra fearures
